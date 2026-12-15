@@ -1250,6 +1250,10 @@ impl ServerHandler for UnicaServer {
                     if matches!(channel, human_choice::ChoiceChannel::None) {
                         return Ok(CallToolResponse::Complete(result));
                     }
+                    let result = match receipt_id {
+                        Some(from_task_id) => link_task_continuation(result, from_task_id),
+                        None => result,
+                    };
                     let result = human_choice::name_the_choice(result, &choice, &option, &steps);
                     let earlier = answered
                         .iter()
@@ -1633,6 +1637,45 @@ fn task_internal_error_detailed(detail: RefusalDetail) -> ErrorData {
             "detailCode": detail.as_str(),
         })),
     )
+}
+
+/// A modern compatibility receipt keeps the original Task ID while a
+/// human-choice retry may hand the operation off to a new Task. The returned
+/// Task remains the polling/cancellation target; this relation lets clients
+/// verify why its ID differs from the receipt they answered.
+fn link_task_continuation(
+    mut result: CallToolResult,
+    from_task_id: unica_execution_contract::invocation::TaskId,
+) -> CallToolResult {
+    let from_task_id = from_task_id.to_string();
+    let Some(structured) = result.structured_content.as_mut() else {
+        return result;
+    };
+    let Some(data) = structured
+        .get_mut("data")
+        .and_then(Value::as_object_mut)
+    else {
+        return result;
+    };
+    let target = data
+        .get("task")
+        .and_then(Value::as_object)
+        .and_then(|task| {
+            let status = task.get("status").and_then(Value::as_str);
+            let task_id = task.get("taskId").and_then(Value::as_str)?;
+            matches!(status, Some("queued" | "working"))
+                .then(|| task_id.to_owned())
+        });
+    if let Some(to_task_id) = target.filter(|id| id != &from_task_id) {
+        data.insert(
+            "continuation".to_owned(),
+            serde_json::json!({
+                "fromTaskId": from_task_id,
+                "toTaskId": to_task_id
+            }),
+        );
+    }
+    result
 }
 
 /// One tool call the door runs for a `tools/call`: the requested call, or
