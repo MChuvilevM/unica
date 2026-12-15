@@ -2552,7 +2552,7 @@ fn plan_apply(
                         "object.remove",
                         &at_path,
                     )?;
-                    let descriptor = PathBuf::from(layout.directory).join(format!("{name}.xml"));
+                    let descriptor = std::path::PathBuf::from(layout.directory).join(format!("{name}.xml"));
                     if !snapshot.entries().contains_key(&descriptor)
                         && staged
                             .proposal()
