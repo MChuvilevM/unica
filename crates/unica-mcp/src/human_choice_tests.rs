@@ -945,6 +945,167 @@ async fn a_receipt_stops_the_chosen_chain_until_its_predecessor_finishes() {
     client.shutdown().await;
 }
 
+/// A compatibility retry may hand work off to a new Task. The response
+/// identifies both receipts, and cancellation addresses the new Task.
+#[tokio::test]
+async fn a_task_result_retry_links_and_cancels_the_following_task() {
+    use unica_execution::receipt_ledger::{
+        receipt_key_digest, request_scope_hash, CoreIdentityDigest, ReceiptKey, RequestIdentity,
+    };
+    use unica_execution_contract::invocation::{InvocationStatus, TaskId};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let workspace_path = workspace.path().to_str().unwrap();
+    let core: CoreIdentityDigest = "15".repeat(32).parse().unwrap();
+    let original_id = TaskId::new();
+    let following_id = TaskId::new();
+
+    let mut refusal = DomainResult::canonical_rejection(
+        None,
+        unica_refusal::RefusalCode::InvalidState,
+        REFUSAL,
+    );
+    refusal.human_choice = Some(Box::new(choice()));
+    let mut original = canonical_snapshot(
+        original_id,
+        InvocationStatus::Completed,
+        Some(refusal),
+    );
+    let arguments = unica_execution::invocation::normalized_arguments_hash(&push_call(false));
+    let receipt_key = ReceiptKey::new(
+        original.invocation_id(),
+        original_id,
+        RequestIdentity::new(
+            core.clone(),
+            V5ToolIdentity::Run,
+            arguments.clone(),
+            request_scope_hash(workspace_path).unwrap(),
+        ),
+    );
+    if let V5DaemonTaskSnapshot::Completed {
+        choice_request,
+        receipt_key_digest: digest,
+        ..
+    } = &mut original
+    {
+        *choice_request = Some((V5ToolIdentity::Run, arguments));
+        *digest = receipt_key_digest(&receipt_key);
+    } else {
+        unreachable!();
+    }
+
+    let following = canonical_snapshot(following_id, InvocationStatus::Working, None);
+    let cancelled = canonical_snapshot(following_id, InvocationStatus::Cancelled, None);
+    let original_for_read = original.clone();
+    let original_for_wait = original.clone();
+    let following_for_read = following.clone();
+    let cancelled_for_cancel = cancelled.clone();
+    let cancelled_ids = Arc::new(Mutex::new(Vec::new()));
+    let observed_cancelled_ids = Arc::clone(&cancelled_ids);
+
+    let call: Arc<CanonicalCallHandler> = Arc::new(move |tool, args, _, _, _| {
+        assert_eq!(tool, V5ToolIdentity::Run);
+        assert_eq!(args, &push_call(true));
+        Ok(CanonicalCallOutcome::Task(following.clone()))
+    });
+    let get: Arc<CanonicalTaskHandler> = Arc::new(move |id, _| {
+        if id == original_id {
+            Ok(original_for_read.clone())
+        } else if id == following_id {
+            Ok(following_for_read.clone())
+        } else {
+            Err(V5TaskExchangeError::Protocol(V5DaemonErrorCode::TaskNotFound))
+        }
+    });
+    let wait: Arc<CanonicalTaskWaitHandler> = Arc::new(move |id, _, _, _| {
+        assert_eq!(id, original_id);
+        Ok(original_for_wait.clone())
+    });
+    let cancel: Arc<CanonicalTaskHandler> = Arc::new(move |id, _| {
+        observed_cancelled_ids.lock().unwrap().push(id);
+        if id == following_id {
+            Ok(cancelled_for_cancel.clone())
+        } else {
+            Err(V5TaskExchangeError::Protocol(V5DaemonErrorCode::TaskNotFound))
+        }
+    });
+    let mut server = UnicaServer::with_canonical_v13_task_handlers(call, get, wait, cancel);
+    let SurfaceToolRouter::CanonicalV13(router) = &mut server.router else {
+        unreachable!();
+    };
+    router.choice_scope =
+        crate::daemon_router::choice_scope_verifier(workspace_path.to_owned().into(), core);
+
+    let (mut client, _) = spawn_unica_server(server);
+    let read = json!({
+        "name": "unica.task.result",
+        "arguments": {"taskId": original_id.to_string(), "waitMs": 0},
+        "_meta": modern_elicitation_meta()
+    });
+    client
+        .send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":read}))
+        .await;
+    let asked = client.receive().await;
+    assert_eq!(asked["result"]["resultType"], "input_required", "{asked}");
+
+    let mut retry = read;
+    retry["requestState"] = asked["result"]["requestState"].clone();
+    retry["inputResponses"] = json!({
+        human_choice::CHOICE_INPUT_KEY: {
+            "action": "accept",
+            "content": {"choice": "overwrite"}
+        }
+    });
+    client
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":retry}))
+        .await;
+    let handed_off = client.receive().await;
+    let structured = &handed_off["result"]["structuredContent"];
+    assert_eq!(
+        structured["data"]["continuation"]["fromTaskId"],
+        original_id.to_string(),
+        "{handed_off}"
+    );
+    assert_eq!(
+        structured["data"]["continuation"]["toTaskId"],
+        following_id.to_string(),
+        "{handed_off}"
+    );
+    assert_eq!(
+        structured["data"]["task"]["taskId"],
+        following_id.to_string(),
+        "{handed_off}"
+    );
+    assert_eq!(structured["data"]["task"]["status"], "working", "{handed_off}");
+    assert_eq!(
+        structured["next"][0]["args"]["taskId"],
+        following_id.to_string(),
+        "{handed_off}"
+    );
+
+    let cancel = json!({
+        "name": "unica.task.cancel",
+        "arguments": {"taskId": following_id.to_string()},
+        "_meta": modern_elicitation_meta()
+    });
+    client
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":cancel}))
+        .await;
+    let cancelled_response = client.receive().await;
+    assert_eq!(
+        cancelled_response["result"]["structuredContent"]["data"]["task"]["taskId"],
+        following_id.to_string(),
+        "{cancelled_response}"
+    );
+    assert_eq!(
+        cancelled_response["result"]["structuredContent"]["data"]["task"]["status"],
+        "cancelled",
+        "{cancelled_response}"
+    );
+    assert_eq!(cancelled_ids.lock().unwrap().as_slice(), [following_id]);
+    client.shutdown().await;
+}
+
 /// A new frontend uses only the daemon receipt and the consuming request's
 /// workspace, including when the reader answers a question after reconnect.
 #[tokio::test]
