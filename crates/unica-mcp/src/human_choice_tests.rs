@@ -1002,10 +1002,13 @@ async fn a_task_result_retry_links_and_cancels_the_following_task() {
     let cancelled_for_cancel = cancelled.clone();
     let cancelled_ids = Arc::new(Mutex::new(Vec::new()));
     let observed_cancelled_ids = Arc::clone(&cancelled_ids);
+    let run_calls = Arc::new(Mutex::new(0usize));
+    let observed_run_calls = Arc::clone(&run_calls);
 
     let call: Arc<CanonicalCallHandler> = Arc::new(move |tool, args, _, _, _| {
         assert_eq!(tool, V5ToolIdentity::Run);
         assert_eq!(args, &push_call(true));
+        *observed_run_calls.lock().unwrap() += 1;
         Ok(CanonicalCallOutcome::Task(following.clone()))
     });
     let get: Arc<CanonicalTaskHandler> = Arc::new(move |id, _| {
@@ -1082,6 +1085,7 @@ async fn a_task_result_retry_links_and_cancels_the_following_task() {
         following_id.to_string(),
         "{handed_off}"
     );
+    assert_eq!(*run_calls.lock().unwrap(), 1);
 
     let cancel = json!({
         "name": "unica.task.cancel",
@@ -1100,6 +1104,11 @@ async fn a_task_result_retry_links_and_cancels_the_following_task() {
     assert_eq!(
         cancelled_response["result"]["structuredContent"]["data"]["task"]["status"],
         "cancelled",
+        "{cancelled_response}"
+    );
+    assert_eq!(
+        cancelled_response["result"]["structuredContent"]["ok"],
+        false,
         "{cancelled_response}"
     );
     assert_eq!(cancelled_ids.lock().unwrap().as_slice(), [following_id]);
