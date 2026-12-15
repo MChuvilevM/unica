@@ -2546,11 +2546,29 @@ fn plan_apply(
                 let source = crate::infrastructure::native_operations::meta::template_source::MetadataPlanningReadAdapter::new(&authority)
                     .with_removal_scan_observer(observe_removal_scan);
                 let planned = if let Some((snapshot, (layout, name))) = git_removal {
+                    let at_path = format!("ops[{}].args.at", operations[0].index());
                     unica_source_designer::registration::require_untouched_staged_state(
                         &staged.proposal(),
                         "object.remove",
-                        &format!("ops[{}].args.at", operations[0].index()),
+                        &at_path,
                     )?;
+                    let descriptor = PathBuf::from(layout.directory).join(format!("{name}.xml"));
+                    if !snapshot.entries().contains_key(&descriptor)
+                        && staged
+                            .proposal()
+                            .read(&descriptor)
+                            .map_err(|error| ApplyPlanError::staging(error, at_path.clone()))?
+                            .is_some()
+                    {
+                        return Err(ApplyPlanError::new(
+                            ApplyPlanErrorKind::InvalidState,
+                            format!(
+                                "metadata descriptor `{}` exists in the working tree but is absent from the Git index; stage the source changes with `git add` before requesting a new `object.remove` preview (a commit is not required)",
+                                descriptor.display()
+                            ),
+                        )
+                        .at_path(at_path));
+                    }
                     let local_index = GitReferences::default();
                     let index = cache.map_or(&local_index, |cache| &cache.git_references);
                     let candidates = index
@@ -2576,6 +2594,27 @@ fn plan_apply(
                         &code_type_plan,
                     )?;
                     let conflicts = proposal.into_conflicts();
+                    if !conflicts.is_empty() {
+                        let paths = conflicts
+                            .iter()
+                            .take(8)
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let remainder = conflicts.len().saturating_sub(8);
+                        let remainder = if remainder == 0 {
+                            String::new()
+                        } else {
+                            format!(" (and {remainder} more)")
+                        };
+                        return Err(ApplyPlanError::new(
+                            ApplyPlanErrorKind::InvalidState,
+                            format!(
+                                "`object.remove` changes files that differ from the Git index: {paths}{remainder}; stage these changes with `git add` or restore the indexed versions, then request a new preview (a commit is not required)"
+                            ),
+                        )
+                        .at_path(at_path));
+                    }
                     staged
                         .bind_reference_projection(std::sync::Arc::new(GitRemovalFence::new(
                             binding, snapshot, conflicts,
