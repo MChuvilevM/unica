@@ -1043,7 +1043,7 @@ async fn a_task_result_retry_links_and_cancels_the_following_task() {
         "_meta": modern_elicitation_meta()
     });
     client
-        .send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":read}))
+        .send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":read.clone()}))
         .await;
     let asked = client.receive().await;
     assert_eq!(asked["result"]["resultType"], "input_required", "{asked}");
