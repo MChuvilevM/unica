@@ -236,6 +236,64 @@ fn git(root: &Path, args: &[&str]) {
 /// rule: INV.SOURCE.STAGED-REFERENCE-SNAPSHOT
 /// rule: INV.WIRE.APPLY-REQUIRES-THE-FENCE
 #[test]
+fn git_object_removal_explains_when_working_tree_changes_must_be_staged() {
+    let root = all_kinds("2.22");
+    let source = root.path().join("src");
+    let mut mcp = McpProcess::start(root.path());
+    initialize_body_mcp(&mut mcp);
+    git(root.path(), &["init", "--quiet"]);
+    git(
+        root.path(),
+        &["-c", "core.autocrlf=false", "add", "--", "src"],
+    );
+
+    create(&mut mcp, "Catalog", 2);
+    let new_target = "main:Catalog.RemovalTarget";
+    let not_staged = mcp.completed_tool_call(call_tool(4, "unica.apply", request(new_target)));
+    assert_refused(&not_staged, "invalid_state", "Git index");
+    assert!(source.join("Catalogs/RemovalTarget.xml").exists());
+
+    git(
+        root.path(),
+        &["-c", "core.autocrlf=false", "add", "--", "src"],
+    );
+    let sibling_plan = mcp.completed_tool_call(call_tool(
+        5,
+        "unica.apply",
+        json!({
+            "at":"main:Configuration",
+            "ops":[{
+                "op":"object.create",
+                "args":{"values":{"kind":"Catalog","name":"UnstagedSibling"}}
+            }]
+        }),
+    ));
+    let sibling = execute(&mut mcp, 6, &sibling_plan);
+    assert_eq!(sibling["data"]["mode"], "published", "{sibling:#}");
+
+    let changed_root = mcp.completed_tool_call(call_tool(
+        7,
+        "unica.apply",
+        request(new_target),
+    ));
+    assert_refused(&changed_root, "invalid_state", "Configuration.xml");
+
+    git(
+        root.path(),
+        &["-c", "core.autocrlf=false", "add", "--", "src"],
+    );
+    let plan = mcp.completed_tool_call(call_tool(8, "unica.apply", request(new_target)));
+    assert_eq!(plan["data"]["mode"], "preview", "{plan:#}");
+    let removed = execute(&mut mcp, 9, &plan);
+    assert_eq!(removed["data"]["mode"], "published", "{removed:#}");
+    assert!(!source.join("Catalogs/RemovalTarget.xml").exists());
+    assert!(source.join("Catalogs/UnstagedSibling.xml").exists());
+    mcp.finish();
+}
+
+/// rule: INV.SOURCE.STAGED-REFERENCE-SNAPSHOT
+/// rule: INV.WIRE.APPLY-REQUIRES-THE-FENCE
+#[test]
 fn option_removal_blocks_calls_and_unreadable_dependencies_in_both_snapshots() {
     for staged in [false, true] {
         let root = all_kinds("2.22");
